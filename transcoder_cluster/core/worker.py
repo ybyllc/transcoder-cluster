@@ -182,8 +182,8 @@ def list_ffmpeg_encoders(ffmpeg_path: str) -> list:
 
         encoders = []
         for line in result.stdout.splitlines():
-            # 示例: " V..... h264_nvenc           NVIDIA NVENC H.264 encoder"
-            match = re.match(r"^\s*[VAS\.]{6}\s+([^\s]+)\s+", line)
+            # 示例: " V....D libx264            H.264 / AVC ..."；排除 " V..... = Video" 图例行
+            match = re.match(r"^\s*[A-Z\.]{6}\s+([^\s=]\S*)\s+", line)
             if match:
                 encoders.append(match.group(1))
         return sorted(set(encoders))

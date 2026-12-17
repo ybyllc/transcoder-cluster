@@ -35,12 +35,16 @@ def test_parse_trim_start():
 
 
 def test_list_ffmpeg_encoders(monkeypatch):
-    """应从 encoders 输出提取编码器列表。"""
+    """应从 encoders 输出中提取编码器列表（含 D 等标志位，排除图例）。"""
     stdout = """
 Encoders:
- V..... libx264              H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10
- V..... libx265              H.265 / HEVC
- V..... h264_nvenc           NVIDIA NVENC H.264 encoder
+ V..... = Video
+ A..... = Audio
+ ------
+ V....D libx264              H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10
+ V....D libx265              H.265 / HEVC
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder
+ A....D aac                  AAC (Advanced Audio Coding)
 """
 
     def fake_run(*args, **kwargs):
@@ -51,3 +55,5 @@ Encoders:
     assert "libx264" in encoders
     assert "libx265" in encoders
     assert "h264_nvenc" in encoders
+    assert "aac" in encoders
+    assert "=" not in encoders
