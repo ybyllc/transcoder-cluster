@@ -180,6 +180,7 @@ class FFmpegWrapper:
         audio_codec: str = None,
         audio_bitrate: str = None,
         extra: List[str] = None,
+        trim_start: Optional[float] = None,
     ) -> List[str]:
         """
         构建 FFmpeg 参数
@@ -193,6 +194,7 @@ class FFmpegWrapper:
             audio_codec: 音频编码器
             audio_bitrate: 音频比特率
             extra: 额外参数
+            trim_start: 裁剪开头秒数
 
         Returns:
             参数列表
@@ -218,6 +220,9 @@ class FFmpegWrapper:
 
         if audio_bitrate:
             args.extend(["-b:a", audio_bitrate])
+
+        if trim_start:
+            args.extend(["-ss", f"{trim_start:g}"])
 
         if extra:
             args.extend(extra)

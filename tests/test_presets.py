@@ -62,6 +62,22 @@ class TestPresets:
         args = preset.to_ffmpeg_args()
         assert "h264_nvenc" in args
     
+    def test_custom_trim_start_args(self):
+        """自定义参数：保持原分辨率、H.264 软件编码 CRF，并裁剪开头 10 秒。"""
+        preset = TranscodePreset(
+            name="custom",
+            description="custom",
+            codec="libx264",
+            crf=23,
+            trim_start=10,
+        )
+
+        args = preset.to_ffmpeg_args()
+        assert "-vf" not in args
+        assert args[args.index("-c:v") + 1] == "libx264"
+        assert args[args.index("-crf") + 1] == "23"
+        assert args[args.index("-ss") + 1] == "10"
+
     def test_audio_preset(self):
         """测试音频预设"""
         preset = get_preset("audio_mp3")

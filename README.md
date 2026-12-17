@@ -262,6 +262,9 @@ tc-control -i video.mp4 -o output.mp4 --args "-c:v libx265 -crf 28 -preset fast"
 # 缩放到 640x360
 tc-control -i video.mp4 -o output.mp4 --args "-vf scale=640:360 -c:v libx264"
 
+# 保持原分辨率、H.264 CRF 23，并裁剪开头 10 秒
+tc-control -i video.mp4 -o output.mp4 --args "-c:v libx264 -crf 23 -preset medium -c:a aac -b:a 128k -ss 10"
+
 # 提取音频
 tc-control -i video.mp4 -o audio.mp3 --args "-vn -c:a libmp3lame -q:a 2"
 ```

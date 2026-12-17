@@ -282,15 +282,23 @@ class ControllerApp:
         self.max_height_var = ttk.StringVar(value="")
         ttk.Entry(size_row, textvariable=self.max_height_var, width=8).pack(side=LEFT, padx=(4, 0))
 
+        trim_label = ttk.Label(cfg_frame, text="裁剪开头(秒):")
+        trim_label.grid(row=4, column=0, sticky=W, pady=3)
+        ToolTip(trim_label, text="从指定秒数开始保留，之前的画面会被裁掉；0 表示不裁剪。")
+        self.trim_start_var = ttk.StringVar(value="0")
+        self.trim_start_entry = ttk.Entry(cfg_frame, textvariable=self.trim_start_var, width=10)
+        self.trim_start_entry.grid(row=4, column=1, sticky=W, pady=3)
+        ToolTip(self.trim_start_entry, text="从指定秒数开始保留，之前的画面会被裁掉；0 表示不裁剪。")
+
         self.codec_support_var = ttk.StringVar(value="编码器支持: 等待节点")
         ttk.Label(
             cfg_frame,
             textvariable=self.codec_support_var,
             bootstyle="info",
-        ).grid(row=4, column=0, columnspan=2, sticky=W, pady=(6, 0))
+        ).grid(row=5, column=0, columnspan=2, sticky=W, pady=(6, 0))
 
         delete_row = ttk.Frame(cfg_frame)
-        delete_row.grid(row=5, column=0, columnspan=2, sticky=W, pady=(6, 0))
+        delete_row.grid(row=6, column=0, columnspan=2, sticky=W, pady=(6, 0))
         self.delete_original_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             delete_row,
@@ -675,6 +683,11 @@ class ControllerApp:
             width, height = preset.resolution.split(":", 1)
             self.max_width_var.set(width)
             self.max_height_var.set(height)
+        else:
+            self.max_width_var.set("")
+            self.max_height_var.set("")
+
+        self.trim_start_var.set(f"{preset.trim_start:g}" if preset.trim_start else "0")
 
         self._update_crf_tooltip()
         self._update_codec_support_hint()
@@ -746,6 +759,11 @@ class ControllerApp:
         max_height = int(self.max_height_var.get()) if self.max_height_var.get().strip() else None
         scale_filter = self._build_scale_filter(max_width, max_height)
 
+        trim_text = self.trim_start_var.get().strip()
+        trim_start = float(trim_text) if trim_text else 0.0
+        if trim_start < 0:
+            raise ValueError("裁剪秒数不能为负数")
+
         args: List[str] = []
         if codec and codec != "none":
             args.extend(["-c:v", codec])
@@ -769,6 +787,9 @@ class ControllerApp:
 
         if preset and preset.audio_bitrate:
             args.extend(["-b:a", preset.audio_bitrate])
+
+        if trim_start > 0:
+            args.extend(["-ss", f"{trim_start:g}"])
 
         return args
 
@@ -815,7 +836,7 @@ class ControllerApp:
         try:
             ffmpeg_args = self._build_ffmpeg_args()
         except ValueError:
-            Messagebox.show_error("CRF、最大宽/高必须是数字", "错误")
+            Messagebox.show_error("CRF、最大宽/高、裁剪秒数必须是有效数字", "错误")
             return
         except KeyError as error:
             Messagebox.show_error(str(error), "错误")

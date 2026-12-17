@@ -5,7 +5,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -21,6 +21,7 @@ class TranscodePreset:
     preset: str = "medium"
     audio_codec: str = "aac"
     audio_bitrate: str = "128k"
+    trim_start: Optional[float] = None
 
     def to_ffmpeg_args(self) -> List[str]:
         """转换为 FFmpeg 参数列表"""
@@ -42,6 +43,9 @@ class TranscodePreset:
 
         if self.audio_bitrate:
             args.extend(["-b:a", self.audio_bitrate])
+
+        if self.trim_start:
+            args.extend(["-ss", f"{self.trim_start:g}"])
 
         return args
 

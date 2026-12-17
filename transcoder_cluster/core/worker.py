@@ -46,6 +46,27 @@ def parse_ffmpeg_progress(line: str) -> Optional[float]:
     return None
 
 
+def parse_trim_start(ffmpeg_args: list) -> Optional[float]:
+    """从 FFmpeg 参数中解析输出裁剪起点（秒）。"""
+    for index, arg in enumerate(ffmpeg_args):
+        if arg != "-ss" or index + 1 >= len(ffmpeg_args):
+            continue
+        text = str(ffmpeg_args[index + 1]).strip()
+        try:
+            if ":" in text:
+                parts = text.split(":")
+                if len(parts) > 3:
+                    return None
+                seconds = 0.0
+                for part in parts:
+                    seconds = seconds * 60 + float(part)
+                return seconds
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
 def get_ffmpeg_version(ffmpeg_path: str) -> Optional[str]:
     """获取 FFmpeg 版本号。"""
     try:
@@ -292,6 +313,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
             # 获取视频时长
             duration = self._get_video_duration(input_path)
+            trim_start = parse_trim_start(ffmpeg_args)
+            if duration and trim_start and trim_start > 0:
+                duration = max(duration - trim_start, 0)
 
             # 实时读取进度，同时检查停止请求
             last_percent = -1

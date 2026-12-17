@@ -2,7 +2,11 @@
 
 import subprocess
 
-from transcoder_cluster.core.worker import get_ffmpeg_version, list_ffmpeg_encoders
+from transcoder_cluster.core.worker import (
+    get_ffmpeg_version,
+    list_ffmpeg_encoders,
+    parse_trim_start,
+)
 
 
 class DummyResult:
@@ -21,6 +25,13 @@ def test_get_ffmpeg_version(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert get_ffmpeg_version("ffmpeg") == "7.0-full_build-www.gyan.dev"
+
+
+def test_parse_trim_start():
+    """应能从 FFmpeg 参数中解析裁剪起点。"""
+    assert parse_trim_start(["-i", "input.mp4", "-ss", "10"]) == 10
+    assert parse_trim_start(["-ss", "1:02:03.5"]) == 3723.5
+    assert parse_trim_start(["-c:v", "libx264"]) is None
 
 
 def test_list_ffmpeg_encoders(monkeypatch):
