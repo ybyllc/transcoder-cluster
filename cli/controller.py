@@ -148,15 +148,18 @@ def main():
             if result.get("status") == "success":
                 # 下载结果
                 output_file = result.get("output_file")
-                if output_file:
-                    controller.download_result(worker_ip, os.path.basename(output_file), output)
-                print(f"\n✓ 转码完成: {output}")
+                if output_file and not controller.download_result(
+                    worker_ip, os.path.basename(output_file), output
+                ):
+                    print(f"\n[FAIL] 下载转码结果失败: {output}")
+                    sys.exit(1)
+                print(f"\n[OK] 转码完成: {output}")
             else:
-                print(f"\n✗ 转码失败: {result.get('error')}")
+                print(f"\n[FAIL] 转码失败: {result.get('error')}")
                 sys.exit(1)
 
         except Exception as e:
-            print(f"\n✗ 任务失败: {e}")
+            print(f"\n[FAIL] 任务失败: {e}")
             sys.exit(1)
 
         return
