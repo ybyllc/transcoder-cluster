@@ -58,6 +58,60 @@ class WorkerHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def parse_time_value(value: str) -> Optional[float]:
+    """解析 FFmpeg 时间参数（秒 / MM:SS / HH:MM:SS.mmm）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        if ":" not in text:
+            return float(text)
+        parts = text.split(":")
+        if len(parts) > 3:
+            return None
+        seconds = 0.0
+        for part in parts:
+            seconds = seconds * 60 + float(part)
+        return seconds
+    except ValueError:
+        return None
+
+
+def split_input_seek_args(
+    ffmpeg_args: List[str],
+) -> Tuple[List[str], List[str], Optional[float], Optional[float]]:
+    """把 -ss 移到输入侧（-i 之前）实现快速定位裁剪，并提取 -ss/-t 用于进度计算。"""
+    input_args: List[str] = []
+    output_args: List[str] = []
+    seek_seconds: Optional[float] = None
+    limit_seconds: Optional[float] = None
+    args = list(ffmpeg_args or [])
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "-ss" and index + 1 < len(args):
+            value = args[index + 1]
+            input_args.extend(["-ss", value])
+            parsed = parse_time_value(value)
+            if parsed is not None:
+                seek_seconds = parsed
+            index += 2
+            continue
+        if arg == "-t" and index + 1 < len(args):
+            value = args[index + 1]
+            output_args.extend(["-t", value])
+            parsed = parse_time_value(value)
+            if parsed is not None:
+                limit_seconds = parsed
+            index += 2
+            continue
+        output_args.append(arg)
+        index += 1
+    return input_args, output_args, seek_seconds, limit_seconds
+
+
 def parse_ffmpeg_progress(line: str) -> Optional[float]:
     """
     解析 FFmpeg 输出中的进度信息
@@ -500,7 +554,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-        cmd = [config.ffmpeg_path, "-y", "-i", input_path] + ffmpeg_args + [output_path]
+        input_args, output_args, seek_seconds, limit_seconds = split_input_seek_args(ffmpeg_args)
+        cmd = [config.ffmpeg_path, "-y"] + input_args + ["-i", input_path] + output_args + [output_path]
         logger.info(f"开始转码: {' '.join(cmd)}")
 
         try:
@@ -525,11 +580,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
             # 保存进程引用以便可以终止
             WorkerHandler._ffmpeg_proc = proc
 
-            # 获取视频时长
-            duration = self._get_video_duration(input_path)
-            trim_start = parse_trim_start(ffmpeg_args)
-            if duration and trim_start and trim_start > 0:
-                duration = max(duration - trim_start, 0)
+            # 获取裁剪后的有效转码时长（用于进度百分比）
+            duration = self._compute_effective_duration(
+                self._get_video_duration(input_path), seek_seconds, limit_seconds
+            )
 
             # 实时读取进度，同时检查停止请求
             last_percent = -1
@@ -566,7 +620,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 
                 sec = parse_ffmpeg_progress(line)
                 if sec and duration:
-                    percent = int(sec / duration * 100)
+                    percent = max(0, min(100, int(sec / duration * 100)))
                     if percent != last_percent:
                         WorkerHandler.status["progress"] = percent
                         last_percent = percent
@@ -632,6 +686,20 @@ class WorkerHandler(BaseHTTPRequestHandler):
         except Exception as e:
             logger.warning(f"获取视频时长失败: {e}")
             return None
+
+    @staticmethod
+    def _compute_effective_duration(
+        duration: Optional[float], seek_seconds: Optional[float], limit_seconds: Optional[float]
+    ) -> Optional[float]:
+        """计算裁剪后的有效转码时长，用于进度百分比。"""
+        if not duration:
+            return None
+        remaining = duration - (seek_seconds or 0)
+        if limit_seconds is not None:
+            remaining = min(remaining, limit_seconds)
+        if remaining <= 0:
+            return None
+        return remaining
 
     def do_GET(self) -> None:
         """处理 GET 请求"""
