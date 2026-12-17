@@ -311,6 +311,24 @@ class Controller:
             "Content-Type": "application/octet-stream",
             "Content-Length": str(file_size),
         }
+        check_headers = {
+            STREAM_PROTOCOL_HEADER: STREAM_PROTOCOL,
+            STREAM_TASK_ID_HEADER: task.id,
+            "Content-Length": str(file_size),
+        }
+        check_response = requests.post(
+            self._worker_url(worker_ip, "/task/check"),
+            headers=check_headers,
+            timeout=(10, 10),
+        )
+        try:
+            check_body = check_response.json()
+        except ValueError:
+            check_body = {}
+        if check_response.status_code != 200 or check_body.get("status") != "ok":
+            error_message = check_body.get("error") or f"Worker 拒绝接收任务（HTTP {check_response.status_code}）"
+            return {"status": "error", "error": error_message}
+
         logger.info(f"流式提交任务 {task.id} 到 Worker {worker_ip}（{file_size / 1024 / 1024:.1f} MB）")
 
         with open(task.input_file, "rb") as upload_file:

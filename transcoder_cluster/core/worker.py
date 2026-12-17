@@ -218,6 +218,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 self._handle_task_stream()
             else:
                 self._handle_task()
+        elif self.path == "/task/check":
+            self._handle_task_check()
         elif self.path == "/stop":
             self._handle_stop()
         else:
@@ -244,6 +246,41 @@ class WorkerHandler(BaseHTTPRequestHandler):
         """清洗任务号，避免拼入文件名后出现路径分隔符等非法字符。"""
         cleaned = re.sub(r"[^0-9A-Za-z_.-]", "_", str(task_label or "task"))
         return cleaned[:64] or "task"
+
+    def _handle_task_check(self) -> None:
+        """流式上传前置检查（磁盘余量 + 节点空闲），避免大文件上传中途被拒导致连接重置。"""
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_length = 0
+        if content_length <= 0:
+            self._try_send_json(400, {"status": "error", "error": "缺少有效的 Content-Length"})
+            return
+
+        try:
+            free_bytes = shutil.disk_usage(config.work_dir).free
+        except OSError:
+            free_bytes = None
+        if free_bytes is not None and free_bytes < content_length + MIN_FREE_SPACE_MARGIN:
+            self._try_send_json(
+                507,
+                {
+                    "status": "error",
+                    "error": (
+                        f"Worker 磁盘空间不足: 需要 {content_length / 1024 ** 3:.2f}GB，"
+                        f"剩余 {free_bytes / 1024 ** 3:.2f}GB"
+                    ),
+                },
+            )
+            return
+
+        with WorkerHandler._task_lock:
+            current = str(WorkerHandler.status.get("status", "")).lower()
+        if current in ("receiving", "processing"):
+            self._try_send_json(409, {"status": "error", "error": "Worker 正忙，正在处理其他任务"})
+            return
+
+        self._send_json(200, {"status": "ok"})
 
     def _handle_task_stream(self) -> None:
         """处理流式上传任务：分块写入磁盘 → 立即返回 202 → 后台线程执行 FFmpeg。"""
@@ -826,6 +863,8 @@ class Worker:
         """
         self.port = port
         self.work_dir = work_dir or config.work_dir
+        # WorkerHandler 统一读取全局 config.work_dir，这里同步命令行/GUI 指定的目录
+        config.work_dir = self.work_dir
         self.server: Optional[WorkerHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
         self._running = False

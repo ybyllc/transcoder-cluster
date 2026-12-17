@@ -2,6 +2,7 @@
 
 import threading
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,38 @@ def test_stream_rejects_when_worker_busy(tmp_path, stream_worker):
     assert result["status"] == "error"
     assert "正忙" in result["error"]
     assert task.status == "failed"
+
+
+def test_stream_preflight_rejects_low_disk_space(tmp_path, stream_worker, monkeypatch):
+    port, _received = stream_worker
+    import transcoder_cluster.core.worker as worker_module
+
+    DiskUsage = namedtuple("DiskUsage", "total used free")
+    monkeypatch.setattr(worker_module.shutil, "disk_usage", lambda path: DiskUsage(100, 99, 1))
+
+    input_file = tmp_path / "sample.mp4"
+    input_file.write_bytes(b"x" * 1024)
+    controller = Controller()
+    controller.worker_port = port
+    task = controller.create_task(str(input_file), str(tmp_path / "out.mp4"), ["-c:v", "libx265"])
+
+    result = controller.submit_task(task, "127.0.0.1")
+
+    assert result["status"] == "error"
+    assert "磁盘空间不足" in result["error"]
+
+
+def test_worker_work_dir_syncs_config(tmp_path):
+    from transcoder_cluster.core.worker import Worker
+
+    original = config.work_dir
+    try:
+        target = tmp_path / "custom_work"
+        Worker(port=0, work_dir=str(target))
+        assert config.work_dir == str(target)
+        assert target.exists()
+    finally:
+        config.work_dir = original
 
 
 def test_legacy_rejects_oversized_file(tmp_path, monkeypatch):
