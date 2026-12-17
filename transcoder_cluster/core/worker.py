@@ -8,18 +8,47 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, urlparse
 
 from transcoder_cluster.utils.config import config
 from transcoder_cluster.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# 流式传输协议：原始二进制上传 + 异步转码 + 状态轮询，避免整包文件进内存
+STREAM_PROTOCOL = "stream-v1"
+STREAM_PROTOCOL_HEADER = "X-TC-Protocol"
+STREAM_TASK_ID_HEADER = "X-TC-Task-Id"
+STREAM_VIDEO_NAME_HEADER = "X-TC-Video-Name"
+STREAM_FFMPEG_ARGS_HEADER = "X-TC-Ffmpeg-Args"
+LEGACY_PROTOCOL = "legacy-json"
+
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 流式接收分块 1MB
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 流式下发分块 1MB
+MIN_FREE_SPACE_MARGIN = 256 * 1024 * 1024  # Worker 接收前至少预留 256MB 磁盘空间
+
+
+class _TaskStoppedError(Exception):
+    """任务接收阶段收到停止请求。"""
+
+
+def b64url_encode(text: str) -> str:
+    """把 UTF-8 文本编码为可放入 HTTP 头的 base64url 字符串。"""
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def b64url_decode(value: str) -> str:
+    """解码 b64url_encode 生成的字符串。"""
+    stripped = (value or "").strip()
+    padding = "=" * (-len(stripped) % 4)
+    return base64.urlsafe_b64decode((stripped + padding).encode("ascii")).decode("utf-8")
 
 
 class WorkerHTTPServer(ThreadingHTTPServer):
@@ -118,7 +147,8 @@ class WorkerHandler(BaseHTTPRequestHandler):
     capabilities: Dict[str, Any] = {}
     on_task_complete: Optional[Callable] = None
     _output_task_labels: Dict[str, str] = {}
-    
+    _task_lock = threading.Lock()
+
     # 当前 FFmpeg 进程
     _ffmpeg_proc: Optional[subprocess.Popen] = None
     _stop_requested: bool = False
@@ -130,11 +160,195 @@ class WorkerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         """处理 POST 请求"""
         if self.path == "/task":
-            self._handle_task()
+            if self.headers.get(STREAM_PROTOCOL_HEADER) == STREAM_PROTOCOL:
+                self._handle_task_stream()
+            else:
+                self._handle_task()
         elif self.path == "/stop":
             self._handle_stop()
         else:
             self.send_error(404, "Not Found")
+
+    def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
+        """发送 JSON 响应。"""
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _try_send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
+        """尽力发送 JSON 响应（连接已断开时忽略异常）。"""
+        try:
+            self._send_json(status_code, payload)
+        except Exception as error:
+            logger.debug(f"发送响应失败（连接可能已断开）: {error}")
+
+    @staticmethod
+    def _sanitize_task_label(task_label: str) -> str:
+        """清洗任务号，避免拼入文件名后出现路径分隔符等非法字符。"""
+        cleaned = re.sub(r"[^0-9A-Za-z_.-]", "_", str(task_label or "task"))
+        return cleaned[:64] or "task"
+
+    def _handle_task_stream(self) -> None:
+        """处理流式上传任务：分块写入磁盘 → 立即返回 202 → 后台线程执行 FFmpeg。"""
+        input_path = None
+        output_path = None
+        task_label = "unknown"
+        accepted = False
+        try:
+            task_label = self.headers.get(STREAM_TASK_ID_HEADER) or "unknown"
+            try:
+                video_name = b64url_decode(self.headers.get(STREAM_VIDEO_NAME_HEADER, ""))
+                ffmpeg_args = json.loads(b64url_decode(self.headers.get(STREAM_FFMPEG_ARGS_HEADER, "")))
+                if not isinstance(ffmpeg_args, list):
+                    raise ValueError("ffmpeg_args 必须是列表")
+            except Exception as error:
+                self._try_send_json(400, {"status": "error", "error": f"任务头信息无效: {error}"})
+                return
+
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                content_length = 0
+            if content_length <= 0:
+                self._try_send_json(400, {"status": "error", "error": "缺少有效的 Content-Length"})
+                return
+
+            # 接收前检查磁盘余量，避免装下一半才发现空间不足
+            try:
+                free_bytes = shutil.disk_usage(config.work_dir).free
+            except OSError:
+                free_bytes = None
+            if free_bytes is not None and free_bytes < content_length + MIN_FREE_SPACE_MARGIN:
+                self._try_send_json(
+                    507,
+                    {
+                        "status": "error",
+                        "error": (
+                            f"Worker 磁盘空间不足: 需要 {content_length / 1024 ** 3:.2f}GB，"
+                            f"剩余 {free_bytes / 1024 ** 3:.2f}GB"
+                        ),
+                    },
+                )
+                return
+
+            safe_name = os.path.basename(str(video_name).replace("\\", "/")).strip() or "input.mp4"
+            upload_name = f"{self._sanitize_task_label(task_label)}_{safe_name}"
+            input_path = os.path.join(config.work_dir, upload_name)
+            output_path = os.path.join(config.work_dir, "output_" + upload_name)
+
+            with WorkerHandler._task_lock:
+                current = str(WorkerHandler.status.get("status", "")).lower()
+                if current in ("receiving", "processing"):
+                    self._try_send_json(409, {"status": "error", "error": "Worker 正忙，正在处理其他任务"})
+                    return
+                WorkerHandler._stop_requested = False
+                WorkerHandler.status = {
+                    "status": "receiving",
+                    "current_task": None,
+                    "progress": 0,
+                    "task_id": task_label,
+                    "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+
+            logger.info(f"开始流式接收任务 {task_label}，总大小: {content_length / 1024 / 1024:.2f} MB")
+            received = 0
+            with open(input_path, "wb") as target:
+                while received < content_length:
+                    if WorkerHandler._stop_requested:
+                        raise _TaskStoppedError()
+                    to_read = min(UPLOAD_CHUNK_SIZE, content_length - received)
+                    chunk = self.rfile.read(to_read)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+                    received += len(chunk)
+                    WorkerHandler.status["progress"] = int(received * 100 / content_length)
+
+            if WorkerHandler._stop_requested:
+                raise _TaskStoppedError()
+            if received != content_length:
+                raise IOError(f"上传不完整: 已接收 {received}/{content_length} 字节")
+            logger.info(f"任务 {task_label} 文件接收完成")
+
+            WorkerHandler.status = {
+                "status": "processing",
+                "current_task": input_path,
+                "progress": 0,
+                "task_id": task_label,
+                "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._send_json(202, {"status": "accepted", "task_id": task_label})
+            accepted = True
+            threading.Thread(
+                target=self._run_stream_task,
+                args=(input_path, output_path, ffmpeg_args, task_label),
+                daemon=True,
+            ).start()
+        except _TaskStoppedError:
+            WorkerHandler.status = {
+                "status": "stopped",
+                "current_task": None,
+                "progress": 0,
+                "task_id": task_label,
+                "error": "转码被用户中断",
+                "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._try_send_json(200, {"status": "stopped", "error": "转码被用户中断"})
+        except Exception as e:
+            logger.error(f"处理流式任务失败: {e}")
+            WorkerHandler.status = {
+                "status": "error",
+                "current_task": None,
+                "progress": 0,
+                "task_id": task_label,
+                "error": str(e),
+                "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._try_send_json(500, {"status": "error", "error": str(e)})
+        finally:
+            if not accepted:
+                # 未成功进入转码阶段（参数错误/中断/上传失败）：清理半成品文件
+                self._safe_remove_file(input_path, reason="任务结束", task_label=task_label)
+                self._safe_remove_file(output_path, reason="任务失败", task_label=task_label)
+
+    def _run_stream_task(
+        self, input_path: str, output_path: str, ffmpeg_args: List[str], task_label: str
+    ) -> None:
+        """后台线程：执行 FFmpeg 并清理输入/失败产物。"""
+        transcode_success = False
+        try:
+            result = self._execute_ffmpeg(input_path, output_path, ffmpeg_args, task_label=task_label)
+            transcode_success = result.get("status") == "success"
+            if transcode_success:
+                self._output_task_labels[os.path.basename(output_path)] = task_label
+        except Exception as error:
+            logger.error(f"后台转码线程异常: {error}")
+            WorkerHandler.status = {
+                "status": "error",
+                "current_task": None,
+                "progress": 0,
+                "task_id": task_label,
+                "error": str(error),
+                "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        finally:
+            WorkerHandler._ffmpeg_proc = None
+            # 输入文件在任务结束后即删除，避免源视频滞留。
+            self._safe_remove_file(input_path, reason="任务结束", task_label=task_label)
+            if not transcode_success:
+                self._output_task_labels.pop(os.path.basename(output_path), None)
+                self._safe_remove_file(output_path, reason="任务失败", task_label=task_label)
+            else:
+                # 成功任务输出由下载接口优先清理，并加超时兜底。
+                self._schedule_cleanup(
+                    output_path,
+                    delay_seconds=self.TASK_OUTPUT_TTL_SECONDS,
+                    reason=f"超时未下载自动清理({self.TASK_OUTPUT_TTL_SECONDS}s)",
+                    task_label=task_label,
+                )
 
     @staticmethod
     def _safe_remove_file(file_path: Optional[str], reason: str = "", task_label: Optional[str] = None) -> None:
@@ -336,6 +550,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                         "current_task": None,
                         "progress": 0,
                         "task_id": task_label,
+                        "error": "转码被用户中断",
                         "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     }
                     logger.info("FFmpeg 进程已终止")
@@ -369,6 +584,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     "current_task": None,
                     "progress": 0,
                     "task_id": task_label,
+                    "error": "转码被用户中断",
                     "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 return {"status": "stopped", "error": "转码被用户中断"}
@@ -379,6 +595,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     "current_task": None,
                     "progress": 100,
                     "task_id": task_label,
+                    "output_file": output_path,
                     "end_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 logger.info(f"转码完成: {output_path}")
@@ -439,14 +656,20 @@ class WorkerHandler(BaseHTTPRequestHandler):
             file_path = os.path.join(config.work_dir, safe_name)
             if os.path.exists(file_path):
                 task_label = self._output_task_labels.pop(safe_name, None)
+                ascii_ext = os.path.splitext(safe_name)[1].encode("ascii", "ignore").decode("ascii")
+                encoded_name = quote(safe_name, safe="")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+                self.send_header(
+                    "Content-Disposition",
+                    f"attachment; filename=\"download{ascii_ext}\"; filename*=UTF-8''{encoded_name}",
+                )
+                self.send_header("Content-Length", str(os.path.getsize(file_path)))
                 self.end_headers()
                 try:
                     with open(file_path, "rb") as f:
                         while True:
-                            chunk = f.read(1024 * 1024)
+                            chunk = f.read(DOWNLOAD_CHUNK_SIZE)
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
@@ -505,6 +728,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "ffmpeg_version": ffmpeg_version,
             "encoders": encoders,
             "nvenc_supported": nvenc_supported,
+            "protocols": [LEGACY_PROTOCOL, STREAM_PROTOCOL],
         }
         return cls.capabilities
 

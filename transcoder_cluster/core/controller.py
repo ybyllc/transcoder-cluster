@@ -8,19 +8,36 @@ import base64
 import concurrent.futures
 import json
 import os
+import shutil
 import socket
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 
+from transcoder_cluster.core.worker import (
+    DOWNLOAD_CHUNK_SIZE,
+    STREAM_FFMPEG_ARGS_HEADER,
+    STREAM_PROTOCOL,
+    STREAM_PROTOCOL_HEADER,
+    STREAM_TASK_ID_HEADER,
+    STREAM_VIDEO_NAME_HEADER,
+    b64url_encode,
+)
 from transcoder_cluster.utils.config import config
 from transcoder_cluster.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# 旧版 Worker 仍走 base64 JSON 整包提交，内存占用约为文件大小的数倍，超过该大小直接拒绝
+LEGACY_UPLOAD_LIMIT_BYTES = 512 * 1024 * 1024
+STREAM_POLL_INTERVAL = 0.5
+STREAM_UNKNOWN_STATUS_LIMIT = 30
 
 
 @dataclass
@@ -58,24 +75,31 @@ class Controller:
             port: 服务端口
         """
         self.port = port or config.control_port
+        self.worker_port = config.worker_port
         self.workers: List[str] = []
         self.tasks: List[Task] = []
         self._task_counter = 0
         self._task_lock = threading.Lock()
 
-    def scan_workers(self, subnet: str = None, port: int = 9000) -> List[str]:
+    def _worker_url(self, worker_ip: str, path: str) -> str:
+        """拼接 Worker HTTP 地址。"""
+        return f"http://{worker_ip}:{self.worker_port}{path}"
+
+    def scan_workers(self, subnet: str = None, port: int = None) -> List[str]:
         """
         扫描局域网内的 Worker 节点
 
         Args:
             subnet: 网段，如 "192.168.1."
-            port: Worker 端口
+            port: Worker 端口（默认取 config.worker_port）
 
         Returns:
             发现的 Worker IP 列表
         """
         if subnet is None:
             subnet = self._get_local_subnet()
+        if port is None:
+            port = self.worker_port
 
         logger.info(f"扫描网段 {subnet}* 的 Worker 节点...")
 
@@ -86,7 +110,7 @@ class Controller:
         def check_worker(ip: str) -> Optional[str]:
             """检查单个 IP 是否有 Worker 服务"""
             try:
-                r = requests.get(f"http://{ip}:{port}/ping", timeout=0.1)
+                r = requests.get(self._worker_url(ip, "/ping"), timeout=0.1)
                 if r.text == "pong":
                     return ip
             except Exception:
@@ -246,28 +270,15 @@ class Controller:
         task.start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         try:
-            # 读取视频文件
-            with open(task.input_file, "rb") as f:
-                video_data = f.read()
+            capabilities = self.get_worker_capabilities(worker_ip)
+            if capabilities.get("error"):
+                raise RuntimeError(f"无法连接 Worker {worker_ip}: {capabilities['error']}")
 
-            # 构建请求
-            payload = {
-                "task_id": task.id,
-                "video_file": {
-                    "name": os.path.basename(task.input_file),
-                    "data": base64.b64encode(video_data).decode("utf-8"),
-                },
-                "ffmpeg_args": task.ffmpeg_args,
-            }
-
-            logger.info(f"提交任务 {task.id} 到 Worker {worker_ip}")
-
-            # 发送请求
-            r = requests.post(
-                f"http://{worker_ip}:9000/task", data=json.dumps(payload), timeout=3600  # 1小时超时
-            )
-
-            result = r.json()
+            protocols = capabilities.get("protocols") or []
+            if STREAM_PROTOCOL in protocols:
+                result = self._submit_task_stream(task, worker_ip)
+            else:
+                result = self._submit_task_legacy(task, worker_ip)
 
             if result.get("status") == "success":
                 task.status = "completed"
@@ -289,9 +300,107 @@ class Controller:
             logger.error(f"提交任务失败: {e}")
             raise
 
+    def _submit_task_stream(self, task: Task, worker_ip: str) -> Dict[str, Any]:
+        """流式上传文件到 Worker 并轮询任务状态，全程不把整包文件读入内存。"""
+        file_size = os.path.getsize(task.input_file)
+        headers = {
+            STREAM_PROTOCOL_HEADER: STREAM_PROTOCOL,
+            STREAM_TASK_ID_HEADER: task.id,
+            STREAM_VIDEO_NAME_HEADER: b64url_encode(os.path.basename(task.input_file)),
+            STREAM_FFMPEG_ARGS_HEADER: b64url_encode(json.dumps(task.ffmpeg_args, ensure_ascii=False)),
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(file_size),
+        }
+        logger.info(f"流式提交任务 {task.id} 到 Worker {worker_ip}（{file_size / 1024 / 1024:.1f} MB）")
+
+        with open(task.input_file, "rb") as upload_file:
+            response = requests.post(
+                self._worker_url(worker_ip, "/task"),
+                data=upload_file,
+                headers=headers,
+                timeout=(10, 300),
+            )
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+
+        if response.status_code not in (200, 202):
+            error_message = body.get("error") or f"Worker 返回 HTTP {response.status_code}"
+            return {"status": "error", "error": error_message}
+        if body.get("status") != "accepted":
+            if body.get("status"):
+                return body
+            return {"status": "error", "error": "Worker 未接受任务"}
+
+        logger.info(f"任务 {task.id} 上传完成，等待 Worker {worker_ip} 转码...")
+        return self._wait_worker_task(worker_ip, task)
+
+    def _wait_worker_task(self, worker_ip: str, task: Task) -> Dict[str, Any]:
+        """轮询 Worker 状态直到任务结束（成功/失败/中断/节点失联）。"""
+        consecutive_unknown = 0
+        while True:
+            status = self.get_worker_status(worker_ip)
+            state = str(status.get("status") or "").lower()
+            status_task_id = status.get("task_id")
+            same_task = status_task_id is None or str(status_task_id) == task.id
+
+            if state == "unknown":
+                consecutive_unknown += 1
+                if consecutive_unknown >= STREAM_UNKNOWN_STATUS_LIMIT:
+                    raise RuntimeError(
+                        f"无法获取 Worker {worker_ip} 状态: {status.get('error') or '节点不可达'}"
+                    )
+                time.sleep(1.0)
+                continue
+            consecutive_unknown = 0
+
+            if same_task:
+                if state in ("completed", "success"):
+                    return {"status": "success", "output_file": status.get("output_file") or ""}
+                if state in ("error", "failed", "fail", "stopped"):
+                    error_message = status.get("error")
+                    if not error_message and state == "stopped":
+                        error_message = "转码被用户中断"
+                    return {"status": state, "error": error_message or "Worker 转码失败"}
+
+            time.sleep(STREAM_POLL_INTERVAL)
+
+    def _submit_task_legacy(self, task: Task, worker_ip: str) -> Dict[str, Any]:
+        """旧版 Worker 的 base64 JSON 整包提交（仅用于兼容旧节点，限制文件大小）。"""
+        file_size = os.path.getsize(task.input_file)
+        if file_size > LEGACY_UPLOAD_LIMIT_BYTES:
+            return {
+                "status": "error",
+                "error": (
+                    f"Worker {worker_ip} 版本过旧（不支持流式传输），"
+                    f"大文件 {file_size / 1024 ** 3:.2f}GB 无法提交，请升级该节点 Worker"
+                ),
+            }
+
+        with open(task.input_file, "rb") as f:
+            video_data = f.read()
+
+        payload = {
+            "task_id": task.id,
+            "video_file": {
+                "name": os.path.basename(task.input_file),
+                "data": base64.b64encode(video_data).decode("utf-8"),
+            },
+            "ffmpeg_args": task.ffmpeg_args,
+        }
+
+        logger.info(f"提交任务 {task.id} 到旧版 Worker {worker_ip}")
+        response = requests.post(
+            self._worker_url(worker_ip, "/task"),
+            data=json.dumps(payload),
+            timeout=3600,
+        )
+        return response.json()
+
     def download_result(self, worker_ip: str, filename: str, save_path: str) -> bool:
         """
-        从 Worker 下载转码结果
+        从 Worker 流式下载转码结果
 
         Args:
             worker_ip: Worker IP
@@ -301,24 +410,48 @@ class Controller:
         Returns:
             是否下载成功
         """
+        tmp_path = f"{save_path}.part"
         try:
-            url = f"http://{worker_ip}:9000/download?file={filename}"
-            r = requests.get(url)
+            url = self._worker_url(worker_ip, f"/download?file={quote(filename)}")
+            with requests.get(url, stream=True, timeout=(10, 300)) as response:
+                if response.status_code != 200:
+                    logger.error(f"下载失败: HTTP {response.status_code}")
+                    return False
 
-            if r.status_code == 200:
-                with open(save_path, "wb") as f:
-                    f.write(r.content)
-                logger.info(f"下载完成: {save_path}")
-                return True
-            return False
+                content_length = response.headers.get("Content-Length")
+                if content_length and content_length.isdigit():
+                    needed = int(content_length)
+                    save_dir = os.path.dirname(os.path.abspath(save_path))
+                    free_bytes = shutil.disk_usage(save_dir).free
+                    if free_bytes < needed:
+                        logger.error(
+                            f"下载失败: 磁盘空间不足（需要 {needed / 1024 ** 3:.2f}GB，"
+                            f"剩余 {free_bytes / 1024 ** 3:.2f}GB）"
+                        )
+                        return False
+
+                os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+                with open(tmp_path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                        if chunk:
+                            f.write(chunk)
+
+            os.replace(tmp_path, save_path)
+            logger.info(f"下载完成: {save_path}")
+            return True
         except Exception as e:
             logger.error(f"下载失败: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
             return False
 
     def get_worker_status(self, worker_ip: str) -> Dict[str, Any]:
         """获取 Worker 状态"""
         try:
-            r = requests.get(f"http://{worker_ip}:9000/status", timeout=5)
+            r = requests.get(self._worker_url(worker_ip, "/status"), timeout=5)
             return r.json()
         except Exception as e:
             logger.error(f"获取 Worker 状态失败: {e}")
@@ -327,7 +460,7 @@ class Controller:
     def stop_worker_task(self, worker_ip: str) -> bool:
         """请求 Worker 停止当前转码任务。"""
         try:
-            r = requests.post(f"http://{worker_ip}:9000/stop", timeout=5)
+            r = requests.post(self._worker_url(worker_ip, "/stop"), timeout=5)
             if r.status_code != 200:
                 logger.warning(f"请求停止 Worker 失败: {worker_ip} status={r.status_code}")
                 return False
@@ -340,7 +473,7 @@ class Controller:
     def get_worker_capabilities(self, worker_ip: str) -> Dict[str, Any]:
         """获取 Worker 能力信息。"""
         try:
-            r = requests.get(f"http://{worker_ip}:9000/capabilities", timeout=5)
+            r = requests.get(self._worker_url(worker_ip, "/capabilities"), timeout=5)
             return r.json()
         except Exception as e:
             logger.error(f"获取 Worker 能力失败: {e}")
